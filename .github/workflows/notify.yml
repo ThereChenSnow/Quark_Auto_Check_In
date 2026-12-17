@@ -1,0 +1,144 @@
+name: 夸克网盘每日签到
+
+on:
+  schedule:
+    - cron: "17 1 * * *" # 北京时间 09:17
+    - cron: "23 5 * * *" # 北京时间 13:23，失败兜底
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quark-signin-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  sign-in:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 获取北京时间日期
+        id: date
+        shell: bash
+        run: echo "today=$(TZ='Asia/Shanghai' date +'%Y-%m-%d')" >> "$GITHUB_OUTPUT"
+
+      - name: 恢复今日成功标记
+        id: cache-success
+        uses: actions/cache/restore@v6
+        with:
+          path: .cache/quark-signin
+          key: quark-signed-${{ steps.date.outputs.today }}
+
+      - name: 今日已完成签到
+        if: steps.cache-success.outputs.cache-hit == 'true'
+        run: echo "今日已全部签到成功，跳过重复执行。"
+
+      - name: 检出代码
+        if: steps.cache-success.outputs.cache-hit != 'true'
+        uses: actions/checkout@v7
+
+      - name: 随机延迟
+        if: steps.cache-success.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            max_delay=10
+          else
+            max_delay=60
+          fi
+          delay=$((RANDOM % (max_delay + 1)))
+          echo "随机延迟 ${delay} 秒后开始执行。"
+          sleep "$delay"
+
+      - name: 设置 Python 环境
+        if: steps.cache-success.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 安装依赖
+        if: steps.cache-success.outputs.cache-hit != 'true'
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: 执行签到脚本
+        id: signin
+        if: steps.cache-success.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          COOKIE_QUARK: ${{ secrets.COOKIE_QUARK }}
+        run: |
+          set -o pipefail
+          python checkIn_Quark.py 2>&1 | tee signin_output.log
+
+      - name: 生成今日成功标记
+        if: success() && steps.cache-success.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .cache/quark-signin
+          echo "${{ steps.date.outputs.today }}" > .cache/quark-signin/success
+
+      - name: 保存今日成功标记
+        if: success() && steps.cache-success.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: .cache/quark-signin
+          key: quark-signed-${{ steps.date.outputs.today }}
+
+      - name: 推送签到结果到 Telegram
+        if: always() && steps.cache-success.outputs.cache-hit != 'true' && steps.signin.outcome != 'skipped'
+        shell: bash
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          SIGNIN_OUTCOME: ${{ steps.signin.outcome }}
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: |
+          python - <<'EOF'
+          import html
+          import json
+          import os
+          import urllib.request
+
+          token = os.environ.get("TG_BOT_TOKEN", "").strip()
+          chat_id = os.environ.get("TG_CHAT_ID", "").strip()
+          outcome = os.environ.get("SIGNIN_OUTCOME", "")
+          run_url = os.environ.get("RUN_URL", "")
+
+          log_text = ""
+          if os.path.exists("signin_output.log"):
+              with open("signin_output.log", "r", encoding="utf-8", errors="replace") as f:
+                  log_text = f.read().strip()
+
+          marker = "----------夸克网盘开始签到----------"
+          if marker in log_text:
+              log_text = log_text[log_text.index(marker):]
+
+          if len(log_text) > 3200:
+              log_text = "…(已截断前面日志)\n" + log_text[-3200:]
+
+          title_icon = "✅" if outcome == "success" else "❌"
+          safe_log = html.escape(log_text) if log_text else "无签到日志输出（可能依赖安装或前置步骤失败）"
+
+          message = (
+              f"{title_icon} <b>夸克网盘签到通知</b>\n\n"
+              f"<pre>{safe_log}</pre>\n\n"
+              f"<a href=\"{run_url}\">查看完整工作流日志</a>"
+          )
+
+          url = f"https://api.telegram.org/bot{token}/sendMessage"
+          payload = {
+              "chat_id": chat_id,
+              "text": message,
+              "parse_mode": "HTML",
+              "disable_web_page_preview": True,
+          }
+          req = urllib.request.Request(
+              url,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              print("Telegram 推送响应:", resp.read().decode("utf-8"))
+          EOF
