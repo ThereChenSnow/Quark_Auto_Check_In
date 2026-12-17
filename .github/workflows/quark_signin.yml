@@ -63,10 +63,14 @@ jobs:
         run: python -m pip install --disable-pip-version-check -r requirements.txt
 
       - name: 执行签到脚本
+        id: signin
         if: steps.cache-success.outputs.cache-hit != 'true'
+        shell: bash
         env:
           COOKIE_QUARK: ${{ secrets.COOKIE_QUARK }}
-        run: python checkIn_Quark.py
+        run: |
+          set -o pipefail
+          python checkIn_Quark.py 2>&1 | tee signin_output.log
 
       - name: 生成今日成功标记
         if: success() && steps.cache-success.outputs.cache-hit != 'true'
@@ -80,3 +84,64 @@ jobs:
         with:
           path: .cache/quark-signin
           key: quark-signed-${{ steps.date.outputs.today }}
+
+      - name: 推送签到结果到 Telegram
+        if: always() && steps.cache-success.outputs.cache-hit != 'true' && steps.signin.outcome != 'skipped'
+        shell: bash
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          SIGNIN_OUTCOME: ${{ steps.signin.outcome }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: |
+          python - <<'EOF'
+          import html
+          import json
+          import os
+          import urllib.request
+
+          token = os.environ.get("TG_BOT_TOKEN", "").strip()
+          chat_id = os.environ.get("TG_CHAT_ID", "").strip()
+          outcome = os.environ.get("SIGNIN_OUTCOME", "")
+          event_name = os.environ.get("EVENT_NAME", "")
+          ref_name = os.environ.get("REF_NAME", "")
+          run_url = os.environ.get("RUN_URL", "")
+
+          log_text = ""
+          if os.path.exists("signin_output.log"):
+              with open("signin_output.log", "r", encoding="utf-8", errors="replace") as f:
+                  log_text = f.read().strip()
+
+          if len(log_text) > 3200:
+              log_text = "…(已截断前面日志)\n" + log_text[-3200:]
+
+          status_text = "✅ 成功" if outcome == "success" else "❌ 失败"
+          safe_log = html.escape(log_text) if log_text else "未捕获到签到输出"
+
+          message = (
+              f"<b>夸克网盘每日签到</b>\n"
+              f"• <b>状态：</b>{status_text}\n"
+              f"• <b>仓库：</b><code>ThereChenSnow/Quark_Auto_Check_In</code>\n"
+              f"• <b>触发方式：</b><code>{html.escape(event_name)}</code>\n"
+              f"• <b>分支：</b><code>{html.escape(ref_name)}</code>\n"
+              f"• <a href=\"{html.escape(run_url, quote=True)}\">查看运行详情</a>\n\n"
+              f"<pre>Run python checkIn_Quark.py\n{safe_log}</pre>"
+          )
+
+          payload = {
+              "chat_id": chat_id,
+              "text": message,
+              "parse_mode": "HTML",
+              "disable_web_page_preview": True,
+          }
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{token}/sendMessage",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              print("Telegram 推送响应:", resp.read().decode("utf-8"))
+          EOF
