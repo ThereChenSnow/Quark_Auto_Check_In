@@ -2,8 +2,10 @@ name: 夸克网盘每日签到
 
 on:
   schedule:
-    - cron: "17 1 * * *" # 北京时间 09:17
-    - cron: "23 5 * * *" # 北京时间 13:23，失败兜底
+    - cron: "17 9 * * *"
+      timezone: "Asia/Shanghai"
+    - cron: "23 13 * * *"
+      timezone: "Asia/Shanghai"
   workflow_dispatch:
 
 permissions:
