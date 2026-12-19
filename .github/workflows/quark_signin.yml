@@ -6,6 +6,8 @@ on:
       timezone: "Asia/Shanghai"
     - cron: "23 13 * * *"
       timezone: "Asia/Shanghai"
+    - cron: "45 14 * * *"
+      timezone: "Asia/Shanghai"
   workflow_dispatch:
 
 permissions:
